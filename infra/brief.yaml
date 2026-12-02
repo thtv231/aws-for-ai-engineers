@@ -1,0 +1,475 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Brief - an AI document service (AWS for AI Engineers, final stack).
+  Upload a document -> S3 event -> Lambda ingest -> SQS -> Fargate worker -> Bedrock (Nova) -> S3 + DynamoDB.
+  No NAT gateway, no load balancer: nothing here is billed per hour while idle except what the worker runs.
+  Stack name must be lowercase (it becomes part of the bucket name).
+
+Parameters:
+  WorkerImageUri:
+    Type: String
+    Description: ECR image URI of the worker (scripts/push_worker.ps1 prints it)
+  Summarizer:
+    Type: String
+    Default: bedrock
+    AllowedValues: [bedrock, extractive]
+    Description: bedrock = Amazon Nova Micro; extractive = free offline fallback
+  ModelId:
+    Type: String
+    Default: amazon.nova-micro-v1:0
+  MaxTasks:
+    Type: Number
+    Default: 4
+    MinValue: 1
+    MaxValue: 20
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Optional. Receives an email when a job lands in the dead-letter queue (confirm the subscription).
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Resources:
+  # ---------- network: 2 public subnets, no NAT; S3 + DynamoDB reached through free gateway endpoints ----------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Ref AWS::StackName}]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref InternetGateway}
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties: {RouteTableId: !Ref RouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref InternetGateway}
+  SubnetARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetA, RouteTableId: !Ref RouteTable}
+  SubnetBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetB, RouteTableId: !Ref RouteTable}
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref RouteTable]
+  DynamoDbEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.dynamodb
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref RouteTable]
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Brief worker - no inbound traffic at all
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS to AWS APIs}
+
+  # ---------- data ----------
+  DocsBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: IngestInvokePermission
+    Properties:
+      BucketName: !Sub ${AWS::StackName}-${AWS::AccountId}-docs
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - {Id: expire-uploads, Status: Enabled, Prefix: uploads/, ExpirationInDays: 30}
+          - {Id: expire-summaries, Status: Enabled, Prefix: summaries/, ExpirationInDays: 90}
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt IngestFunction.Arn
+            Filter: {S3Key: {Rules: [{Name: prefix, Value: uploads/}]}}
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: job_id, AttributeType: S}
+        - {AttributeName: user_id, AttributeType: S}
+        - {AttributeName: created_at, AttributeType: N}
+      KeySchema: [{AttributeName: job_id, KeyType: HASH}]
+      GlobalSecondaryIndexes:
+        - IndexName: by_user
+          KeySchema: [{AttributeName: user_id, KeyType: HASH}, {AttributeName: created_at, KeyType: RANGE}]
+          Projection: {ProjectionType: ALL}
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties: {MessageRetentionPeriod: 1209600}
+  JobsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 360
+      ReceiveMessageWaitTimeSeconds: 20
+      RedrivePolicy: {deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn, maxReceiveCount: 3}
+
+  # ---------- Lambda "api": POST /jobs, GET /jobs/{id}, GET /jobs ----------
+  ApiFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: brief-api
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:Query]
+                Resource: [!GetAtt JobsTable.Arn, !Sub "${JobsTable.Arn}/index/by_user"]
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub arn:aws:s3:::${AWS::StackName}-${AWS::AccountId}-docs/uploads/*
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:aws:s3:::${AWS::StackName}-${AWS::AccountId}-docs/summaries/*
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 10
+      Role: !GetAtt ApiFunctionRole.Arn
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref JobsTable
+          BUCKET_NAME: !Sub ${AWS::StackName}-${AWS::AccountId}-docs
+      Code:
+        ZipFile: |
+          import json, os, time, uuid
+          import boto3
+          s3 = boto3.client("s3", config=boto3.session.Config(signature_version="s3v4"))
+          table = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+          BUCKET = os.environ["BUCKET_NAME"]
+
+          def reply(code, body):
+              # DynamoDB returns numbers as Decimal; send them as plain JSON numbers
+              as_number = lambda d: int(d) if d == int(d) else float(d)
+              return {"statusCode": code, "headers": {"content-type": "application/json"}, "body": json.dumps(body, default=as_number)}
+
+          def handler(event, context):
+              method = event["requestContext"]["http"]["method"]
+              path = event.get("rawPath", "/").rstrip("/")
+              user = (event.get("headers") or {}).get("x-user", "demo")
+              if method == "POST" and path == "/jobs":
+                  job_id = uuid.uuid4().hex
+                  table.put_item(Item={"job_id": job_id, "user_id": user, "created_at": int(time.time()), "status": "WAITING_UPLOAD"})
+                  url = s3.generate_presigned_url("put_object", Params={"Bucket": BUCKET, "Key": f"uploads/{job_id}.txt"}, ExpiresIn=900)
+                  return reply(201, {"job_id": job_id, "upload_url": url})
+              if method == "GET" and path.startswith("/jobs/"):
+                  item = table.get_item(Key={"job_id": path.split("/")[2]}).get("Item")
+                  if not item:
+                      return reply(404, {"error": "no such job"})
+                  if item["status"] == "DONE":
+                      item["summary_url"] = s3.generate_presigned_url("get_object", Params={"Bucket": BUCKET, "Key": f"summaries/{item['job_id']}.txt"}, ExpiresIn=900)
+                  return reply(200, item)
+              if method == "GET" and path == "/jobs":
+                  from boto3.dynamodb.conditions import Key
+                  items = table.query(IndexName="by_user", KeyConditionExpression=Key("user_id").eq(user), ScanIndexForward=False, Limit=20)["Items"]
+                  return reply(200, {"jobs": items})
+              return reply(404, {"error": "unknown route"})
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub ${AWS::StackName}-api
+      ProtocolType: HTTP
+      Target: !GetAtt ApiFunction.Arn
+  ApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*
+
+  # ---------- Lambda "ingest": S3 upload -> job QUEUED -> SQS ----------
+  IngestFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: brief-ingest
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: [dynamodb:GetItem, dynamodb:UpdateItem], Resource: !GetAtt JobsTable.Arn}
+              - {Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt JobsQueue.Arn}
+  IngestFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 10
+      Role: !GetAtt IngestFunctionRole.Arn
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref JobsTable
+          QUEUE_URL: !Ref JobsQueue
+      Code:
+        ZipFile: |
+          import json, os, time, urllib.parse
+          import boto3
+          sqs = boto3.client("sqs")
+          table = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+
+          def handler(event, context):
+              queued = 0
+              for record in event["Records"]:
+                  key = urllib.parse.unquote_plus(record["s3"]["object"]["key"])
+                  job_id = key.split("/")[-1].rsplit(".", 1)[0]
+                  if "Item" not in table.get_item(Key={"job_id": job_id}):
+                      print(f"ignoring {key}: no such job")
+                      continue
+                  # Mark QUEUED first (the worker only claims QUEUED jobs), then send.
+                  # A repeated S3 event for a job still QUEUED sends a duplicate message: harmless,
+                  # because the worker's claim step lets only one copy do the work.
+                  try:
+                      table.update_item(
+                          Key={"job_id": job_id},
+                          UpdateExpression="SET #s = :q, queued_at = :t",
+                          ConditionExpression="#s = :w OR #s = :q",
+                          ExpressionAttributeNames={"#s": "status"},
+                          ExpressionAttributeValues={":q": "QUEUED", ":w": "WAITING_UPLOAD", ":t": int(time.time())},
+                      )
+                  except table.meta.client.exceptions.ConditionalCheckFailedException:
+                      print(f"{job_id} is already running or done: ignoring repeated event")
+                      continue
+                  sqs.send_message(QueueUrl=os.environ["QUEUE_URL"], MessageBody=json.dumps({"job_id": job_id}))
+                  queued += 1
+              return {"queued": queued}
+  IngestInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref IngestFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub arn:aws:s3:::${AWS::StackName}-${AWS::AccountId}-docs
+
+  # ---------- worker on ECS Fargate ----------
+  Cluster:
+    Type: AWS::ECS::Cluster
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {RetentionInDays: 7}
+  WorkerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy]
+  WorkerTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: brief-worker
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:ChangeMessageVisibility], Resource: !GetAtt JobsQueue.Arn}
+              - {Effect: Allow, Action: [dynamodb:GetItem, dynamodb:UpdateItem], Resource: !GetAtt JobsTable.Arn}
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:aws:s3:::${AWS::StackName}-${AWS::AccountId}-docs/uploads/*
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub arn:aws:s3:::${AWS::StackName}-${AWS::AccountId}-docs/summaries/*
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${AWS::StackName}-${AWS::AccountId}-docs
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/${ModelId}
+  WorkerTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
+      ExecutionRoleArn: !GetAtt WorkerExecutionRole.Arn
+      TaskRoleArn: !GetAtt WorkerTaskRole.Arn
+      ContainerDefinitions:
+        - Name: worker
+          Image: !Ref WorkerImageUri
+          Essential: true
+          Environment:
+            - {Name: QUEUE_URL, Value: !Ref JobsQueue}
+            - {Name: TABLE_NAME, Value: !Ref JobsTable}
+            - {Name: BUCKET_NAME, Value: !Sub "${AWS::StackName}-${AWS::AccountId}-docs"}
+            - {Name: SUMMARIZER, Value: !Ref Summarizer}
+            - {Name: MODEL_ID, Value: !Ref ModelId}
+            - {Name: AWS_DEFAULT_REGION, Value: !Ref AWS::Region}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref WorkerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: worker
+  WorkerService:
+    Type: AWS::ECS::Service
+    DependsOn: [DefaultRoute, S3Endpoint, DynamoDbEndpoint]
+    Properties:
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: 0
+      TaskDefinition: !Ref WorkerTaskDefinition
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref SubnetA, !Ref SubnetB]
+          SecurityGroups: [!Ref WorkerSecurityGroup]
+
+  # ---------- scale on the work waiting: 0 tasks when the queue is empty ----------
+  WorkerScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub service/${Cluster}/${WorkerService.Name}
+      MinCapacity: 0
+      MaxCapacity: !Ref MaxTasks
+  ScaleOutPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: brief-scale-out
+      PolicyType: StepScaling
+      ScalingTargetId: !Ref WorkerScalableTarget
+      StepScalingPolicyConfiguration:
+        AdjustmentType: ExactCapacity
+        Cooldown: 60
+        MetricAggregationType: Maximum
+        StepAdjustments:
+          # bounds are relative to the alarm threshold (1 visible message)
+          - {MetricIntervalLowerBound: 0, MetricIntervalUpperBound: 49, ScalingAdjustment: 1}
+          - {MetricIntervalLowerBound: 49, MetricIntervalUpperBound: 149, ScalingAdjustment: 2}
+          - {MetricIntervalLowerBound: 149, ScalingAdjustment: !Ref MaxTasks}
+  ScaleOutAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Jobs are waiting -> run workers
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt JobsQueue.QueueName}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions: [!Ref ScaleOutPolicy]
+  ScaleInPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: brief-scale-in
+      PolicyType: StepScaling
+      ScalingTargetId: !Ref WorkerScalableTarget
+      StepScalingPolicyConfiguration:
+        AdjustmentType: ExactCapacity
+        Cooldown: 60
+        MetricAggregationType: Maximum
+        StepAdjustments:
+          - {MetricIntervalUpperBound: 0, ScalingAdjustment: 0}
+  ScaleInAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Queue empty and nothing in flight for 5 minutes -> 0 workers
+      EvaluationPeriods: 5
+      Threshold: 0
+      ComparisonOperator: LessThanOrEqualToThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref ScaleInPolicy]
+      Metrics:
+        - Id: visible
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/SQS, MetricName: ApproximateNumberOfMessagesVisible, Dimensions: [{Name: QueueName, Value: !GetAtt JobsQueue.QueueName}]}
+            Period: 60
+            Stat: Maximum
+        - Id: inflight
+          ReturnData: false
+          MetricStat:
+            Metric: {Namespace: AWS/SQS, MetricName: ApproximateNumberOfMessagesNotVisible, Dimensions: [{Name: QueueName, Value: !GetAtt JobsQueue.QueueName}]}
+            Period: 60
+            Stat: Maximum
+        - Id: total
+          Expression: visible + inflight
+          Label: messages waiting or in flight
+          ReturnData: true
+
+  # ---------- alarm: a job failed 3 times ----------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlarmEmail
+    Properties:
+      Subscription: [{Protocol: email, Endpoint: !Ref AlarmEmail}]
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A job failed 3 times and is in the dead-letter queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt DeadLetterQueue.QueueName}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
+Outputs:
+  ApiUrl:
+    Value: !GetAtt HttpApi.ApiEndpoint
+  BucketName:
+    Value: !Sub ${AWS::StackName}-${AWS::AccountId}-docs
+  QueueUrl:
+    Value: !Ref JobsQueue
+  TableName:
+    Value: !Ref JobsTable
+  ClusterName:
+    Value: !Ref Cluster
