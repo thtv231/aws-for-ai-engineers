@@ -149,6 +149,37 @@ def test_crash_after_model_call_reuses_summary(aws):
     assert job["status"] == "DONE" and job["model"] == "reused" and job["model_calls"] == 0
 
 
+def test_kill_after_model_call(aws):
+    """Lesson 10.5 on fake AWS: a task dies after the model call, before DONE; the message comes back."""
+    api, ingest = load_lambda("ApiFunction"), load_lambda("IngestFunction")
+    calls = []
+
+    def fake_model(text):
+        calls.append(1)
+        return {"summary": "short", "input_tokens": 120, "output_tokens": 20, "model": "fake"}
+
+    for idempotent, expected in [(False, 2), (True, 1)]:
+        job_id = http(api, "POST", "/jobs")[1]["job_id"]
+        upload_and_ingest(aws, ingest, job_id)
+        [message] = receive(aws)
+        calls.clear()
+        original = aws["table"].update_item
+
+        def die_before_done(**kw):  # the first attempt is killed right before it marks DONE
+            if ":done" in kw.get("ExpressionAttributeValues", {}):
+                raise SystemExit("task killed")
+            return original(**kw)
+
+        aws["table"].update_item = die_before_done
+        with pytest.raises(SystemExit):
+            worker.process(message["Body"], aws["table"], aws["s3"], BUCKET, now=1000, summarizer=fake_model, idempotent=idempotent)
+        aws["table"].update_item = original
+        later = 1000 + worker.LEASE_SECONDS + 1
+        assert worker.process(message["Body"], aws["table"], aws["s3"], BUCKET, now=later, summarizer=fake_model, idempotent=idempotent)
+        job = aws["table"].get_item(Key={"job_id": job_id})["Item"]
+        assert job["status"] == "DONE" and job["model_calls"] == expected and len(calls) == expected
+
+
 def test_ingest_ignores_unknown_upload(aws):
     ingest = load_lambda("IngestFunction")
     assert upload_and_ingest(aws, ingest, "not-a-job") == {"queued": 0}

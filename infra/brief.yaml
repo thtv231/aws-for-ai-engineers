@@ -22,6 +22,27 @@ Parameters:
     Default: 4
     MinValue: 1
     MaxValue: 20
+  Idempotent:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Lab switch (lesson 10.5). false turns off the worker's claim and summary-reuse checks.
+  PauseBeforeDone:
+    Type: Number
+    Default: 0
+    Description: Lab switch (lesson 10.5). Seconds the worker waits between the model call and DONE.
+  SimulatedModelSeconds:
+    Type: Number
+    Default: 0
+    Description: Lab switch (lesson 11.3). Seconds added to each summary to stand in for model latency.
+  VisibilityTimeout:
+    Type: Number
+    Default: 360
+    Description: Seconds a received message stays hidden; a job whose task dies comes back after this.
+  LeaseSeconds:
+    Type: Number
+    Default: 300
+    Description: How long a worker's claim on a job lasts (shorter than VisibilityTimeout).
   AlarmEmail:
     Type: String
     Default: ""
@@ -130,7 +151,7 @@ Resources:
   JobsQueue:
     Type: AWS::SQS::Queue
     Properties:
-      VisibilityTimeout: 360
+      VisibilityTimeout: !Ref VisibilityTimeout
       ReceiveMessageWaitTimeSeconds: 20
       RedrivePolicy: {deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn, maxReceiveCount: 3}
 
@@ -141,7 +162,7 @@ Resources:
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
-      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole, arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess]
       Policies:
         - PolicyName: brief-api
           PolicyDocument:
@@ -160,6 +181,7 @@ Resources:
     Type: AWS::Lambda::Function
     Properties:
       Runtime: python3.12
+      TracingConfig: {Mode: Active}   # X-Ray traces each invocation (lesson 14.3)
       Handler: index.handler
       MemorySize: 256
       Timeout: 10
@@ -223,7 +245,7 @@ Resources:
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
-      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole, arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess]
       Policies:
         - PolicyName: brief-ingest
           PolicyDocument:
@@ -235,6 +257,7 @@ Resources:
     Type: AWS::Lambda::Function
     Properties:
       Runtime: python3.12
+      TracingConfig: {Mode: Active}   # X-Ray traces each invocation (lesson 14.3)
       Handler: index.handler
       MemorySize: 128
       Timeout: 10
@@ -343,6 +366,10 @@ Resources:
             - {Name: SUMMARIZER, Value: !Ref Summarizer}
             - {Name: MODEL_ID, Value: !Ref ModelId}
             - {Name: AWS_DEFAULT_REGION, Value: !Ref AWS::Region}
+            - {Name: IDEMPOTENT, Value: !Ref Idempotent}
+            - {Name: PAUSE_BEFORE_DONE, Value: !Ref PauseBeforeDone}
+            - {Name: SIMULATED_MODEL_SECONDS, Value: !Ref SimulatedModelSeconds}
+            - {Name: LEASE_SECONDS, Value: !Ref LeaseSeconds}
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -462,6 +489,31 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
 
+  # ---------- one page for Brief (lesson 14.3) ----------
+  JobsDoneFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref WorkerLogGroup
+      FilterPattern: '"done ("'
+      MetricTransformations:
+        - {MetricNamespace: Brief, MetricName: !Sub "${AWS::StackName}-jobs-done", MetricValue: "1", DefaultValue: 0}
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub ${AWS::StackName}
+      DashboardBody: !Sub |
+        {"widgets": [
+          {"type": "metric", "x": 0, "y": 0, "width": 12, "height": 6, "properties": {"title": "Queue: waiting and in flight", "region": "${AWS::Region}", "stat": "Maximum", "period": 60,
+            "metrics": [["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${JobsQueue.QueueName}", {"label": "waiting"}],
+                        [".", "ApproximateNumberOfMessagesNotVisible", ".", ".", {"label": "in flight"}]]}},
+          {"type": "metric", "x": 12, "y": 0, "width": 12, "height": 6, "properties": {"title": "Jobs done per minute", "region": "${AWS::Region}", "stat": "Sum", "period": 60,
+            "metrics": [["Brief", "${AWS::StackName}-jobs-done", {"label": "done"}]]}},
+          {"type": "metric", "x": 0, "y": 6, "width": 12, "height": 6, "properties": {"title": "Lambda errors", "region": "${AWS::Region}", "stat": "Sum", "period": 60,
+            "metrics": [["AWS/Lambda", "Errors", "FunctionName", "${ApiFunction}", {"label": "api"}], ["...", "${IngestFunction}", {"label": "ingest"}]]}},
+          {"type": "metric", "x": 12, "y": 6, "width": 12, "height": 6, "properties": {"title": "Dead-letter queue", "region": "${AWS::Region}", "stat": "Maximum", "period": 60,
+            "metrics": [["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${DeadLetterQueue.QueueName}", {"label": "failed 3 times"}]]}}
+        ]}
+
 Outputs:
   ApiUrl:
     Value: !GetAtt HttpApi.ApiEndpoint
@@ -473,3 +525,7 @@ Outputs:
     Value: !Ref JobsTable
   ClusterName:
     Value: !Ref Cluster
+  ServiceName:
+    Value: !GetAtt WorkerService.Name
+  DashboardName:
+    Value: !Ref Dashboard

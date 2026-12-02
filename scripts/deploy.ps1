@@ -3,7 +3,8 @@
 param(
     [string]$Stack = "brief",
     [string]$Summarizer = "bedrock",
-    [string]$Region = "us-east-1"
+    [string]$Region = "us-east-1",
+    [string[]]$Params = @()   # extra stack parameters, e.g. -Params PauseBeforeDone=45,Idempotent=false
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
@@ -32,7 +33,7 @@ if ($LASTEXITCODE -ne 0) { throw "docker push failed" }
 aws cloudformation deploy --region $Region --stack-name $Stack `
     --template-file "$root/infra/brief.yaml" `
     --capabilities CAPABILITY_IAM `
-    --parameter-overrides WorkerImageUri=$image Summarizer=$Summarizer `
+    --parameter-overrides WorkerImageUri=$image Summarizer=$Summarizer @Params `
     --tags project=brief
 if ($LASTEXITCODE -ne 0) { throw "deploy failed" }
 
