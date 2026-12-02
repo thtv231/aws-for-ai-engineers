@@ -54,7 +54,8 @@ def test_v1_over_http(tmp_path):
 import pytest  # noqa: E402
 
 
-@pytest.mark.parametrize("rel", ["labs/ch03-template/brief-v1.yaml", "labs/ch04-observe/brief-v1-observe.yaml"])
+@pytest.mark.parametrize("rel", ["labs/ch03-template/brief-v1.yaml", "labs/ch04-observe/brief-v1-observe.yaml",
+                                 "labs/ch05-private/brief-v1-private.yaml"])
 def test_template_embeds_the_same_v1_code(rel):
     """The chapter templates carry brief_v1.py and summarize.py inline: they must match labs/v1."""
     from cfnlint.decode import cfn_yaml

@@ -64,6 +64,7 @@ Resources:
               GET  /jobs/<id>   the job and its summary
               GET  /health      "ok"
           Documents and summaries go to DATA_DIR on the machine's own disk, or to S3 when BUCKET is set (lesson 5.7).
+          When API_KEY_PARAM names a Parameter Store SecureString, POST /jobs needs that value in the X-Api-Key header (lesson 5.7).
           Every request writes one JSON log line to stdout and to LOG_FILE (chapter 4 ships it to CloudWatch).
           A summarizer failure (for example Bedrock AccessDenied) answers 502, so a 5xx alarm can see it.
 
@@ -85,6 +86,8 @@ Resources:
           DATA_DIR = Path(os.environ.get("DATA_DIR", "/var/lib/brief"))
           LOG_FILE = os.environ.get("LOG_FILE", "/var/log/brief/app.log")
           BUCKET = os.environ.get("BUCKET", "")
+          API_KEY_PARAM = os.environ.get("API_KEY_PARAM", "")
+          API_KEY = None
           MAX_BYTES = 1_000_000
 
 
@@ -147,6 +150,8 @@ Resources:
                   if self.command == "GET" and self.path == "/health":
                       return self.reply(200, {"status": "ok"})
                   if self.command == "POST" and self.path == "/jobs":
+                      if API_KEY and self.headers.get("X-Api-Key") != API_KEY:
+                          return self.reply(401, {"error": "missing or wrong X-Api-Key"})
                       size = int(self.headers.get("Content-Length", "0"))
                       if size == 0 or size > MAX_BYTES:
                           return self.reply(400, {"error": f"send 1 to {MAX_BYTES} bytes of text"})
@@ -180,10 +185,15 @@ Resources:
 
 
           def main():
-              global STORE
+              global STORE, API_KEY
               STORE = Store()
+              if API_KEY_PARAM:  # read once at start, through the instance role: no key in code, env or disk
+                  import boto3
+
+                  API_KEY = boto3.client("ssm").get_parameter(Name=API_KEY_PARAM, WithDecryption=True)["Parameter"]["Value"]
               mode = os.environ.get("SUMMARIZER", "bedrock")
-              log({"event": "start", "port": PORT, "summarizer": mode, "store": f"s3://{BUCKET}" if BUCKET else str(DATA_DIR)})
+              log({"event": "start", "port": PORT, "summarizer": mode, "store": f"s3://{BUCKET}" if BUCKET else str(DATA_DIR),
+                   "api_key": f"from {API_KEY_PARAM}" if API_KEY_PARAM else "off"})
               ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 
 

@@ -1,0 +1,394 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Brief v1, locked down (lesson 5.7): the chapter 3 instance in a private subnet with no route to the internet.
+  It reaches S3 through a free gateway endpoint and Systems Manager through interface endpoints, keeps documents
+  in S3, and reads its API key from Parameter Store through its role. No access keys anywhere.
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small]
+  Summarizer:
+    Type: String
+    Default: extractive
+    AllowedValues: [extractive, bedrock]
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  ApiKeyParam:
+    Type: String
+    Default: /brief/api-key
+    Description: A SecureString you create first (CloudFormation cannot create SecureStrings); see setup.ps1.
+
+Resources:
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: brief-data
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub "${Docs.Arn}/*"
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ApiKeyParam}"
+
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref Role]
+
+  NoInbound:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "Brief v1: no inbound rules"
+      VpcId: !Ref Vpc
+
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-vpc"}]
+
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-private"}]
+
+  PrivateRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  PrivateRoutesLink:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet
+      RouteTableId: !Ref PrivateRoutes
+
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRoutes]
+
+  EndpointSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS from inside the VPC to the interface endpoints
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 10.0.0.0/16}
+
+  SsmEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ssm"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnet]
+      SecurityGroupIds: [!Ref EndpointSg]
+
+  SsmMessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ssmmessages"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnet]
+      SecurityGroupIds: [!Ref EndpointSg]
+
+  Ec2MessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ec2messages"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnet]
+      SecurityGroupIds: [!Ref EndpointSg]
+
+  Docs:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  Server:
+    Type: AWS::EC2::Instance
+    DependsOn: [S3Endpoint, SsmEndpoint, SsmMessagesEndpoint, Ec2MessagesEndpoint, PrivateRoutesLink]
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref Profile
+      SecurityGroupIds: [!GetAtt NoInbound.GroupId]
+      SubnetId: !Ref PrivateSubnet
+      MetadataOptions: {HttpTokens: required}
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-v1"}
+        - {Key: project, Value: brief}
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -e
+          mkdir -p /opt/brief /var/log/brief
+          cat > /opt/brief/brief_v1.py <<'PY'
+          """Brief v1: the whole app on one machine (chapters 2-5).
+
+          One process, standard library only (plus boto3 when it calls Bedrock or S3):
+              POST /jobs        body = the document text   -> summarizes it now, saves both, returns the job
+              GET  /jobs/<id>   the job and its summary
+              GET  /health      "ok"
+          Documents and summaries go to DATA_DIR on the machine's own disk, or to S3 when BUCKET is set (lesson 5.7).
+          When API_KEY_PARAM names a Parameter Store SecureString, POST /jobs needs that value in the X-Api-Key header (lesson 5.7).
+          Every request writes one JSON log line to stdout and to LOG_FILE (chapter 4 ships it to CloudWatch).
+          A summarizer failure (for example Bedrock AccessDenied) answers 502, so a 5xx alarm can see it.
+
+              SUMMARIZER=extractive python3 brief_v1.py          # free, offline
+              SUMMARIZER=bedrock    python3 brief_v1.py          # Amazon Nova Micro through Bedrock
+          """
+          import json
+          import os
+          import sys
+          import time
+          import uuid
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path(__file__).resolve().parent))
+          import summarize  # noqa: E402
+
+          PORT = int(os.environ.get("PORT", "8080"))
+          DATA_DIR = Path(os.environ.get("DATA_DIR", "/var/lib/brief"))
+          LOG_FILE = os.environ.get("LOG_FILE", "/var/log/brief/app.log")
+          BUCKET = os.environ.get("BUCKET", "")
+          API_KEY_PARAM = os.environ.get("API_KEY_PARAM", "")
+          API_KEY = None
+          MAX_BYTES = 1_000_000
+
+
+          class Store:
+              """Local disk by default; S3 when BUCKET is set."""
+
+              def __init__(self):
+                  if BUCKET:
+                      import boto3
+
+                      self.s3 = boto3.client("s3")
+                  else:
+                      DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+              def put(self, key, text):
+                  if BUCKET:
+                      self.s3.put_object(Bucket=BUCKET, Key=key, Body=text.encode("utf-8"))
+                  else:
+                      path = DATA_DIR / key
+                      path.parent.mkdir(parents=True, exist_ok=True)
+                      path.write_text(text, encoding="utf-8")
+
+              def get(self, key):
+                  try:
+                      if BUCKET:
+                          return self.s3.get_object(Bucket=BUCKET, Key=key)["Body"].read().decode("utf-8")
+                      return (DATA_DIR / key).read_text(encoding="utf-8")
+                  except Exception:
+                      return None
+
+
+          STORE = None
+
+
+          def log(record):
+              line = json.dumps(record)
+              print(line, flush=True)
+              try:
+                  Path(LOG_FILE).parent.mkdir(parents=True, exist_ok=True)
+                  with open(LOG_FILE, "a", encoding="utf-8") as f:
+                      f.write(line + "\n")
+              except OSError:
+                  pass
+
+
+          class Handler(BaseHTTPRequestHandler):
+              def log_message(self, *args):  # we write our own JSON log line instead
+                  pass
+
+              def reply(self, status, body):
+                  data = json.dumps(body).encode("utf-8")
+                  self.send_response(status)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(data)))
+                  self.end_headers()
+                  self.wfile.write(data)
+                  return status
+
+              def handle_one(self):
+                  if self.command == "GET" and self.path == "/health":
+                      return self.reply(200, {"status": "ok"})
+                  if self.command == "POST" and self.path == "/jobs":
+                      if API_KEY and self.headers.get("X-Api-Key") != API_KEY:
+                          return self.reply(401, {"error": "missing or wrong X-Api-Key"})
+                      size = int(self.headers.get("Content-Length", "0"))
+                      if size == 0 or size > MAX_BYTES:
+                          return self.reply(400, {"error": f"send 1 to {MAX_BYTES} bytes of text"})
+                      text = self.rfile.read(size).decode("utf-8", errors="replace")
+                      job_id = uuid.uuid4().hex
+                      STORE.put(f"uploads/{job_id}.txt", text)
+                      try:
+                          result = summarize.summarize(text)
+                      except Exception as err:  # e.g. Bedrock AccessDenied or throttling
+                          self.error = f"{type(err).__name__}: {err}"[:300]
+                          return self.reply(502, {"job_id": job_id, "error": "summarizer failed"})
+                      STORE.put(f"summaries/{job_id}.txt", result["summary"])
+                      job = {"job_id": job_id, "status": "DONE", "chars": len(text), **result}
+                      STORE.put(f"jobs/{job_id}.json", json.dumps(job))
+                      return self.reply(201, job)
+                  if self.command == "GET" and self.path.startswith("/jobs/"):
+                      job = STORE.get(f"jobs/{self.path.split('/')[2]}.json")
+                      return self.reply(200, json.loads(job)) if job else self.reply(404, {"error": "no such job"})
+                  return self.reply(404, {"error": "not found"})
+
+              def run(self):
+                  started, self.error = time.time(), None
+                  status = self.handle_one()
+                  record = {"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "method": self.command, "path": self.path,
+                            "status": status, "ms": round((time.time() - started) * 1000)}
+                  if self.error:
+                      record["error"] = self.error
+                  log(record)
+
+              do_GET = do_POST = run
+
+
+          def main():
+              global STORE, API_KEY
+              STORE = Store()
+              if API_KEY_PARAM:  # read once at start, through the instance role: no key in code, env or disk
+                  import boto3
+
+                  API_KEY = boto3.client("ssm").get_parameter(Name=API_KEY_PARAM, WithDecryption=True)["Parameter"]["Value"]
+              mode = os.environ.get("SUMMARIZER", "bedrock")
+              log({"event": "start", "port": PORT, "summarizer": mode, "store": f"s3://{BUCKET}" if BUCKET else str(DATA_DIR),
+                   "api_key": f"from {API_KEY_PARAM}" if API_KEY_PARAM else "off"})
+              ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+          cat > /opt/brief/summarize.py <<'PY'
+          """Two summarizers behind one function.
+
+          - "extractive": free and offline. Picks the highest-scoring sentences by word frequency.
+          - "bedrock": calls Amazon Nova Micro through the Bedrock Converse API and reports token usage.
+          """
+          import os
+          import re
+          from collections import Counter
+
+          MODEL_ID = os.environ.get("MODEL_ID", "amazon.nova-micro-v1:0")
+          MAX_SENTENCES = 3
+
+          _WORD = re.compile(r"[a-zA-Z']+")
+          _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+          _STOP = set(
+              "a an and are as at be but by for from has have in is it its of on or that the this to was were will with".split()
+          )
+
+
+          def split_sentences(text):
+              return [s.strip() for s in _SENTENCE_END.split(text.strip()) if s.strip()]
+
+
+          def extractive(text, max_sentences=MAX_SENTENCES):
+              sentences = split_sentences(text)
+              if len(sentences) <= max_sentences:
+                  return {"summary": " ".join(sentences), "input_tokens": 0, "output_tokens": 0, "model": "extractive"}
+              freq = Counter(w.lower() for w in _WORD.findall(text) if w.lower() not in _STOP)
+
+              def score(sentence):
+                  words = [w.lower() for w in _WORD.findall(sentence) if w.lower() not in _STOP]
+                  return sum(freq[w] for w in words) / (len(words) or 1)
+
+              ranked = sorted(range(len(sentences)), key=lambda i: score(sentences[i]), reverse=True)[:max_sentences]
+              summary = " ".join(sentences[i] for i in sorted(ranked))
+              return {"summary": summary, "input_tokens": 0, "output_tokens": 0, "model": "extractive"}
+
+
+          def bedrock(text, client=None, model_id=MODEL_ID):
+              if client is None:
+                  import boto3
+                  from botocore.config import Config
+
+                  client = boto3.client("bedrock-runtime", config=Config(retries={"mode": "standard", "max_attempts": 6}))
+              response = client.converse(
+                  modelId=model_id,
+                  messages=[{"role": "user", "content": [{"text": f"Summarize this document in at most 3 sentences.\n\n{text}"}]}],
+                  inferenceConfig={"maxTokens": 300, "temperature": 0.2},
+              )
+              usage = response.get("usage", {})
+              return {
+                  "summary": response["output"]["message"]["content"][0]["text"].strip(),
+                  "input_tokens": usage.get("inputTokens", 0),
+                  "output_tokens": usage.get("outputTokens", 0),
+                  "model": model_id,
+              }
+
+
+          def summarize(text, mode=None, client=None):
+              mode = mode or os.environ.get("SUMMARIZER", "bedrock")
+              if mode == "extractive":
+                  return extractive(text)
+              return bedrock(text, client=client)
+          PY
+          dnf install -y python3-boto3 >/dev/null 2>&1 || true
+          cat > /etc/systemd/system/brief.service <<'UNIT'
+          [Unit]
+          Description=Brief v1
+          After=network-online.target
+          [Service]
+          Environment=SUMMARIZER=${Summarizer}
+          Environment=AWS_DEFAULT_REGION=${AWS::Region}
+          Environment=BUCKET=${Docs}
+          Environment=API_KEY_PARAM=${ApiKeyParam}
+          ExecStart=/usr/bin/python3 /opt/brief/brief_v1.py
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          systemctl daemon-reload
+          systemctl enable --now brief
+
+Outputs:
+  InstanceId:
+    Value: !Ref Server
+  InstanceType:
+    Value: !Ref InstanceType
+  Bucket:
+    Value: !Ref Docs
+  RouteTable:
+    Value: !Ref PrivateRoutes
