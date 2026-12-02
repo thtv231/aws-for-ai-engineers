@@ -1,0 +1,67 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Lesson 6.6: a private bucket for Brief's documents. Uploads arrive straight from the client through presigned URLs,
+  a lifecycle rule deletes old uploads, and every new object is reported by EventBridge into a log group.
+
+Parameters:
+  ExpireDays:
+    Type: Number
+    Default: 7
+
+Resources:
+  Docs:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-uploads
+            Status: Enabled
+            Prefix: uploads/
+            ExpirationInDays: !Ref ExpireDays
+          - Id: abort-unfinished-multipart
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  UploadLog:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/events/${AWS::StackName}-uploads"
+      RetentionInDays: 1
+
+  EventsCanWriteLog:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-events-to-logs"
+      PolicyDocument: !Sub >-
+        {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":["events.amazonaws.com","delivery.logs.amazonaws.com"]},
+        "Action":["logs:CreateLogStream","logs:PutLogEvents"],"Resource":"${UploadLog.Arn}"}]}
+
+  NewUpload:
+    Type: AWS::Events::Rule
+    DependsOn: EventsCanWriteLog
+    Properties:
+      Description: Object Created under uploads/ -> log group
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [Object Created]
+        detail:
+          bucket: {name: [!Ref Docs]}
+          object: {key: [{prefix: uploads/}]}
+      Targets:
+        - Id: log
+          Arn: !GetAtt UploadLog.Arn
+
+Outputs:
+  Bucket:
+    Value: !Ref Docs
+  LogGroup:
+    Value: !Ref UploadLog
