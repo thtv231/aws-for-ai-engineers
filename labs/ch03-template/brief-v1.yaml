@@ -55,7 +55,7 @@ Resources:
         Fn::Base64: !Sub |
           #!/bin/bash
           set -e
-          mkdir -p /opt/brief
+          mkdir -p /opt/brief /var/log/brief
           cat > /opt/brief/brief_v1.py <<'PY'
           """Brief v1: the whole app on one machine (chapters 2-5).
 

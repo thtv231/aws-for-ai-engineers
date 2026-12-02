@@ -1,12 +1,12 @@
 # Lesson 3.5: propose a change as a change set, print what CloudFormation would do, and run it only with -Execute.
 # Usage:  ./labs/ch03-template/change.ps1 -InstanceType t3.small            # preview only
 #         ./labs/ch03-template/change.ps1 -InstanceType t3.small -Execute   # preview, then apply
-param([string]$Stack = "brief-v1", [string]$InstanceType = "t3.small", [string]$Summarizer = "extractive",
+param([string]$Stack = "brief-v1", [string]$Template = "$PSScriptRoot/brief-v1.yaml", [string]$InstanceType = "t3.small", [string]$Summarizer = "extractive",
       [switch]$Execute, [string]$Region = "us-east-1")
 $ErrorActionPreference = "Stop"
 $name = "change-" + (Get-Date -Format "HHmmss")
 aws cloudformation create-change-set --region $Region --stack-name $Stack --change-set-name $name `
-    --template-body "file://$PSScriptRoot/brief-v1.yaml" --capabilities CAPABILITY_IAM `
+    --template-body "file://$Template" --capabilities CAPABILITY_IAM `
     --parameters ParameterKey=InstanceType,ParameterValue=$InstanceType ParameterKey=Summarizer,ParameterValue=$Summarizer `
     --query Id --output text | Out-Null
 aws cloudformation wait change-set-create-complete --region $Region --stack-name $Stack --change-set-name $name

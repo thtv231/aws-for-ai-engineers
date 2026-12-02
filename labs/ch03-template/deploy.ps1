@@ -1,10 +1,10 @@
 # Lesson 3.5: create the Brief v1 stack from brief-v1.yaml and wait until it is done.
 # Usage:  ./labs/ch03-template/deploy.ps1 [-Stack brief-v1] [-InstanceType t3.micro]
-param([string]$Stack = "brief-v1", [string]$InstanceType = "t3.micro", [string]$Summarizer = "extractive", [string]$Region = "us-east-1")
+param([string]$Stack = "brief-v1", [string]$Template = "$PSScriptRoot/brief-v1.yaml", [string]$InstanceType = "t3.micro", [string]$Summarizer = "extractive", [string]$Region = "us-east-1")
 $ErrorActionPreference = "Stop"
 $t0 = Get-Date
 aws cloudformation create-stack --region $Region --stack-name $Stack `
-    --template-body "file://$PSScriptRoot/brief-v1.yaml" --capabilities CAPABILITY_IAM `
+    --template-body "file://$Template" --capabilities CAPABILITY_IAM `
     --parameters ParameterKey=InstanceType,ParameterValue=$InstanceType ParameterKey=Summarizer,ParameterValue=$Summarizer `
     --tags Key=project,Value=brief --query StackId --output text | Out-Null
 Write-Host "Creating stack $Stack..."
