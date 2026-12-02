@@ -17,4 +17,4 @@ docker push "${registry}/${Repo}:$tag"
 if ($LASTEXITCODE -ne 0) { throw "docker push failed" }
 Write-Host ("Pushed in {0:N1} s. What ECR stores:" -f ((Get-Date) - $t0).TotalSeconds)
 aws ecr describe-images --region $Region --repository-name $Repo `
-    --query "imageDetails[?imageTags].{tag:imageTags[0],compressed_MB:to_string(imageSizeInBytes),pushed:imagePushedAt}" --output table
+    --query "imageDetails[?imageTags].{tag:imageTags[0],compressed_bytes:imageSizeInBytes,pushed:imagePushedAt}" --output table
