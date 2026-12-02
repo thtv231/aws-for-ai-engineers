@@ -1,0 +1,30 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Lesson 7.4: Brief's jobs table, designed from its access patterns.
+  1) get one job by id            -> table key  job_id
+  2) list a user's jobs, newest first -> index by-user: user_id + created (ISO time sorts as text)
+  On-demand billing: you pay per request, nothing when idle.
+
+Resources:
+  Jobs:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: job_id, AttributeType: S}
+        - {AttributeName: user_id, AttributeType: S}
+        - {AttributeName: created, AttributeType: S}
+      KeySchema:
+        - {AttributeName: job_id, KeyType: HASH}
+      GlobalSecondaryIndexes:
+        - IndexName: by-user
+          KeySchema:
+            - {AttributeName: user_id, KeyType: HASH}
+            - {AttributeName: created, KeyType: RANGE}
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [status, chars]
+
+Outputs:
+  Table:
+    Value: !Ref Jobs
