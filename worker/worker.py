@@ -116,7 +116,7 @@ def main():
     sqs = boto3.client("sqs")
     s3 = boto3.client("s3")
     table = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
-    log.info("worker %s polling %s", WORKER_ID, queue_url)
+    log.info("worker %s version %s polling %s", WORKER_ID, os.environ.get("WORKER_VERSION", "dev"), queue_url)
     while True:
         messages = sqs.receive_message(QueueUrl=queue_url, MaxNumberOfMessages=1, WaitTimeSeconds=20,
                                        MessageSystemAttributeNames=["AWSTraceHeader", "SentTimestamp"]).get("Messages", [])
