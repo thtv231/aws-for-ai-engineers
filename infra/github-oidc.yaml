@@ -110,8 +110,8 @@ Resources:
 
 Outputs:
   DeployRoleArn:
-    Description: put into the repository variable AWS_DEPLOY_ROLE_ARN
+    Description: put into the repository secret AWS_DEPLOY_ROLE_ARN
     Value: !GetAtt DeployRole.Arn
   StackRoleArn:
-    Description: put into the repository variable AWS_CFN_ROLE_ARN
+    Description: put into the repository secret AWS_CFN_ROLE_ARN
     Value: !GetAtt StackRole.Arn

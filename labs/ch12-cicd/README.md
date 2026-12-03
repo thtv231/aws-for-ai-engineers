@@ -27,18 +27,22 @@ aws cloudformation deploy --stack-name brief-github --template-file infra/github
 `Branch` must be the branch you push to: this course's repository uses `master`; new GitHub repositories use `main`
 (then also change `branches: [master]` in `.github/workflows/deploy.yml`).
 
-**2. Give the role ARNs to the workflow** as repository *variables* (not secrets: an ARN is not a password):
+**2. Give the role ARNs to the workflow** as repository **secrets**, and switch deploys on with one **variable**.
+An ARN is not a password, but it contains your account number, and the run logs of a public repository are public:
+GitHub prints secrets as `***`.
 
 ```powershell
 $o = aws cloudformation describe-stacks --stack-name brief-github --query "Stacks[0].Outputs" --output json | ConvertFrom-Json
-gh variable set AWS_DEPLOY_ROLE_ARN --body ($o | ? OutputKey -eq DeployRoleArn).OutputValue
-gh variable set AWS_CFN_ROLE_ARN    --body ($o | ? OutputKey -eq StackRoleArn).OutputValue
-gh variable list
+gh secret set AWS_DEPLOY_ROLE_ARN --body ($o | ? OutputKey -eq DeployRoleArn).OutputValue
+gh secret set AWS_CFN_ROLE_ARN    --body ($o | ? OutputKey -eq StackRoleArn).OutputValue
+gh variable set AWS_DEPLOY --body on
+gh secret list; gh variable list
 ```
 
-In the browser instead: repository → Settings → Secrets and variables → Actions → **Variables** tab → New repository variable.
+In the browser instead: repository → Settings → Secrets and variables → Actions → New repository secret
+(and the **Variables** tab for `AWS_DEPLOY`).
 
-Without `AWS_DEPLOY_ROLE_ARN` the workflow only runs the tests, so forks stay safe and free.
+Without `AWS_DEPLOY=on` the workflow only runs the tests, so forks stay safe and free.
 
 ## Run it
 
@@ -62,7 +66,8 @@ the smoke test, one real document, is what catches it.
 ## Clean up (in this order)
 
 ```powershell
-git revert --no-edit HEAD; gh variable delete AWS_DEPLOY_ROLE_ARN; gh variable delete AWS_CFN_ROLE_ARN; git push
+gh variable delete AWS_DEPLOY; gh secret delete AWS_DEPLOY_ROLE_ARN; gh secret delete AWS_CFN_ROLE_ARN
+git revert --no-edit HEAD; git push                     # tests only now
 ./scripts/teardown.ps1                                  # stack brief first: it still uses brief-cloudformation
 aws cloudformation delete-stack --stack-name brief-github
 aws cloudformation wait stack-delete-complete --stack-name brief-github
