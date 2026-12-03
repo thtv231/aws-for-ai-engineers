@@ -9,6 +9,14 @@ Parameters:
     Type: String
     Description: owner/name of the repository whose workflow may deploy, e.g. your-name/aws-for-ai-engineers
     AllowedPattern: "[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+  SubjectPrefix:
+    Type: String
+    Default: ""
+    Description: >
+      the start of the token's sub claim. Repositories created after 2026-07-15 use immutable IDs
+      (repo:owner@123/name@456); read yours with
+      gh api repos/<owner>/<repo>/actions/oidc/customization/sub -q .sub_claim_prefix
+      Empty = the older format repo:<GitHubRepo>.
   Branch:
     Type: String
     Default: main
@@ -21,6 +29,7 @@ Parameters:
 
 Conditions:
   MakeProvider: !Equals [!Ref CreateProvider, "true"]
+  OldSubject: !Equals [!Ref SubjectPrefix, ""]
 
 Resources:
   # 1. Register GitHub's token issuer with IAM, once per account.
@@ -47,7 +56,10 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepo}:ref:refs/heads/${Branch}
+                token.actions.githubusercontent.com:sub: !If
+                  - OldSubject
+                  - !Sub repo:${GitHubRepo}:ref:refs/heads/${Branch}
+                  - !Sub ${SubjectPrefix}:ref:refs/heads/${Branch}
       Policies:
         - PolicyName: deploy-brief
           PolicyDocument:

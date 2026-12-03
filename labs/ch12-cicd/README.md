@@ -8,18 +8,30 @@ the AWS CLI signed in with `aws login` (lesson 3.4), and the GitHub CLI `gh` sig
 
 ## One-time setup (about 5 minutes)
 
-**1. Create the OIDC provider and two roles** (`infra/github-oidc.yaml`):
+**1. Read your repository's subject prefix.** Repositories created after 2026-07-15 put immutable IDs into the
+token's `sub` claim (`repo:your-name@123/your-repo@456`); older ones use `repo:your-name/your-repo`:
+
+```powershell
+$prefix = gh api repos/<your-name>/<your-repo>/actions/oidc/customization/sub -q .sub_claim_prefix
+$prefix
+```
+
+**2. Create the OIDC provider and two roles** (`infra/github-oidc.yaml`):
 
 ```powershell
 aws cloudformation deploy --stack-name brief-github --template-file infra/github-oidc.yaml `
   --capabilities CAPABILITY_NAMED_IAM --tags project=brief `
-  --parameter-overrides GitHubRepo=<your-name>/<your-repo> Branch=master
+  --parameter-overrides GitHubRepo=<your-name>/<your-repo> SubjectPrefix=$prefix Branch=master
 ```
+
+If the first run fails at "Configure AWS credentials" with `Not authorized to perform sts:AssumeRoleWithWebIdentity`,
+the `sub` in the trust policy does not match the token: check the prefix, update the stack, then
+`gh run rerun <run-id> --failed`.
 
 - `GitHubProvider`: registers `token.actions.githubusercontent.com` with IAM, once per account.
   Already have one? Add `CreateProvider=false`.
 - `brief-github-deploy`: the role the workflow wears. Its trust policy checks two claims:
-  `aud = sts.amazonaws.com` and `sub = repo:<your-name>/<your-repo>:ref:refs/heads/master`.
+  `aud = sts.amazonaws.com` and `sub = <prefix>:ref:refs/heads/master`.
   A fork, another branch or another repository is refused.
   It may push the worker image, run change sets on stack `brief`, and pass one role to CloudFormation. That is all.
 - `brief-cloudformation`: CloudFormation builds Brief's resources with this role, so the workflow never touches IAM itself.
@@ -27,7 +39,7 @@ aws cloudformation deploy --stack-name brief-github --template-file infra/github
 `Branch` must be the branch you push to: this course's repository uses `master`; new GitHub repositories use `main`
 (then also change `branches: [master]` in `.github/workflows/deploy.yml`).
 
-**2. Give the role ARNs to the workflow** as repository **secrets**, and switch deploys on with one **variable**.
+**3. Give the role ARNs to the workflow** as repository **secrets**, and switch deploys on with one **variable**.
 An ARN is not a password, but it contains your account number, and the run logs of a public repository are public:
 GitHub prints secrets as `***`.
 
