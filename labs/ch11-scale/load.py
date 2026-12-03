@@ -25,7 +25,6 @@ a = p.parse_args()
 sess = session()
 out = outputs(sess, a.stack)
 sqs, ecs = sess.client("sqs"), sess.client("ecs")
-table = sess.resource("dynamodb").Table(out["TableName"])
 TOPICS = ["queues", "containers", "autoscaling", "alarms", "retries", "storage", "budgets", "tokens"]
 
 
@@ -39,18 +38,20 @@ t0 = time.time()
 with ThreadPoolExecutor(a.threads) as pool:
     ids = list(pool.map(lambda i: submit(out["ApiUrl"], doc(i), user=f"load{i % 5}"), range(a.count)))
 print(f"{time.time() - t0:5.0f}s  sent {len(ids)} documents ({a.threads} at a time)")
-print("  time  waiting  in-flight  tasks(desired/running)  done")
+print("  time  waiting  in-flight  tasks(desired/running)  done   (SQS counts are approximate)")
 
 
 def done_count():
-    n, kw = 0, {"FilterExpression": "#s = :d", "ExpressionAttributeNames": {"#s": "status"},
-                "ExpressionAttributeValues": {":d": "DONE"}, "Select": "COUNT"}
-    while True:
-        r = table.scan(**kw)
-        n += r["Count"]
-        if "LastEvaluatedKey" not in r:
-            return n
-        kw["ExclusiveStartKey"] = r["LastEvaluatedKey"]
+    """How many of the jobs sent above are DONE (reads only those keys, 100 at a time)."""
+    n, db = 0, sess.resource("dynamodb")
+    for k in range(0, len(ids), 100):
+        req = {out["TableName"]: {"Keys": [{"job_id": j} for j in ids[k:k + 100]], "ProjectionExpression": "#s",
+                                  "ExpressionAttributeNames": {"#s": "status"}}}
+        while req:
+            r = db.batch_get_item(RequestItems=req)
+            n += sum(1 for it in r["Responses"].get(out["TableName"], []) if it.get("status") == "DONE")
+            req = r.get("UnprocessedKeys") or None
+    return n
 
 
 peak, all_done_at = 0, None

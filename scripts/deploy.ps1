@@ -24,10 +24,14 @@ if (-not $found) {
 # cmd /c keeps the password pipe byte-exact (Windows PowerShell 5.1 re-encodes pipes to native programs)
 cmd /c "aws ecr get-login-password --region $Region | docker login --username AWS --password-stdin $registry"
 if ($LASTEXITCODE -ne 0) { throw "docker login to ECR failed" }
+# docker writes progress to stderr; with "Stop", Windows PowerShell 5.1 turns that into an error whenever
+# stderr is redirected, so these two calls run with "Continue" and are checked by their exit codes instead.
+$ErrorActionPreference = "Continue"
 docker build --platform linux/amd64 -t $image "$root/worker"
 if ($LASTEXITCODE -ne 0) { throw "docker build failed" }
 docker push $image
 if ($LASTEXITCODE -ne 0) { throw "docker push failed" }
+$ErrorActionPreference = "Stop"
 
 # 3. Deploy (creates or updates the stack through a change set)
 aws cloudformation deploy --region $Region --stack-name $Stack `

@@ -36,11 +36,16 @@ def job():
 
 
 last = None
-while int(job().get("model_calls", 0)) < 1:
-    status = job().get("status")
-    if status != last:
-        print(f"{time.time() - t0:6.0f}s  status {status}")
-        last = status
+while True:
+    j = job()
+    if j.get("status") == "DONE":
+        sys.exit(f"{time.time() - t0:6.0f}s  the job finished before we could stop the worker: "
+                 f"set PauseBeforeDone=60 first (labs/set-params.ps1, see README.md)")
+    if int(j.get("model_calls", 0)) >= 1:
+        break
+    if j.get("status") != last:
+        print(f"{time.time() - t0:6.0f}s  status {j.get('status')}")
+        last = j.get("status")
     time.sleep(2)
 print(f"{time.time() - t0:6.0f}s  model called once (model_calls = 1), job not DONE yet")
 
