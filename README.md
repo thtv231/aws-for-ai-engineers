@@ -47,6 +47,7 @@ py -3.12 -m venv .venv; .venv/Scripts/pip install boto3 moto[all] cfn-lint pytes
 | `worker/` | worker container: `worker.py` (idempotent job loop), `summarize.py` (Nova or extractive) |
 | `scripts/` | deploy, demo, teardown |
 | `tests/` | end-to-end tests on moto |
+| `labs/` | one folder per live lesson (`ch01-price` 1.4, `ch03-cli` 3.4, … `ch14-ops` 14.3); each script's docstring says how to run it |
 
 Chapter checkpoints are git tags `chNN-start`.
 
