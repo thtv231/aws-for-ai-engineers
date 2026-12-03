@@ -1,6 +1,7 @@
 """Send one document to a deployed Brief and wait for its summary.
 
-Usage:  python scripts/demo.py <ApiUrl> [file.txt]
+Usage:  python scripts/demo.py <ApiUrl> [file.txt] [--timeout SECONDS]
+(--timeout: give up and exit 1 when the summary is not DONE in time; the smoke test in lesson 12.3)
 Uses only the standard library, so it runs anywhere Python 3.9+ runs.
 """
 import json
@@ -25,8 +26,14 @@ def call(method, url, data=None, headers=None):
 
 
 def main():
-    api = sys.argv[1].rstrip("/")
-    text = open(sys.argv[2], encoding="utf-8").read() if len(sys.argv) > 2 else SAMPLE
+    args = sys.argv[1:]
+    timeout = None
+    if "--timeout" in args:
+        i = args.index("--timeout")
+        timeout = float(args[i + 1])
+        del args[i:i + 2]
+    api = args[0].rstrip("/")
+    text = open(args[1], encoding="utf-8").read() if len(args) > 1 else SAMPLE
 
     job = call("POST", f"{api}/jobs", headers={"x-user": "demo"})
     print("job", job["job_id"])
@@ -39,6 +46,8 @@ def main():
         print(f"{time.time() - started:5.0f}s  {status['status']}")
         if status["status"] == "DONE":
             break
+        if timeout and time.time() - started > timeout:
+            sys.exit(f"not DONE after {timeout:.0f} s: the new version does not work")
         time.sleep(10)
     summary = urllib.request.urlopen(status["summary_url"]).read().decode("utf-8")
     print("\nmodel:", status["model"], "| tokens in/out:", status["input_tokens"], "/", status["output_tokens"])

@@ -1,0 +1,76 @@
+# Lesson 12.3: push to master -> test -> build the worker image -> deploy -> smoke test -> roll back if it fails.
+# Deploys only when the repository variable AWS_DEPLOY_ROLE_ARN is set (infra/github-oidc.yaml prints it);
+# without it, only the tests run. No AWS keys are stored anywhere: the job trades GitHub's OIDC token for a role.
+name: deploy
+
+on:
+  push:
+    branches: [master]
+    paths: ["worker/**", "infra/brief.yaml", "scripts/**", "tests/**", ".github/workflows/deploy.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: {python-version: "3.12"}
+      - run: pip install boto3 "moto[all]" cfn-lint pytest
+      - run: python -m pytest -q tests
+      - run: cfn-lint infra/brief.yaml infra/github-oidc.yaml
+
+  deploy:
+    needs: test
+    if: vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    concurrency: brief-deploy           # one deploy at a time
+    permissions:
+      id-token: write                   # lets the job ask GitHub for an OIDC token
+      contents: read
+    env:
+      AWS_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Remember the image running now
+        id: before
+        run: |
+          img=$(aws cloudformation describe-stacks --stack-name brief \
+                --query "Stacks[0].Parameters[?ParameterKey=='WorkerImageUri'].ParameterValue" --output text 2>/dev/null || true)
+          echo "image=$img" >> "$GITHUB_OUTPUT"
+          echo "running now: ${img:-nothing (first deploy)}"
+
+      - name: Build, push, deploy
+        shell: pwsh
+        run: ./scripts/deploy.ps1 -Summarizer extractive -CfnRoleArn "${{ vars.AWS_CFN_ROLE_ARN }}"
+
+      - name: Smoke test (one real document)
+        id: smoke
+        run: |
+          api=$(aws cloudformation describe-stacks --stack-name brief \
+                --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          python scripts/demo.py "$api" --timeout 600
+
+      - name: Roll back to the image before
+        id: rollback
+        if: failure() && steps.smoke.outcome == 'failure' && steps.before.outputs.image != '' && steps.before.outputs.image != 'None'
+        run: |
+          echo "rolling back to ${{ steps.before.outputs.image }}"
+          aws cloudformation deploy --stack-name brief --template-file infra/brief.yaml --capabilities CAPABILITY_IAM \
+            --role-arn "${{ vars.AWS_CFN_ROLE_ARN }}" --tags project=brief \
+            --parameter-overrides WorkerImageUri=${{ steps.before.outputs.image }} Summarizer=extractive
+
+      - name: Smoke test after the rollback
+        if: failure() && steps.rollback.outcome == 'success'
+        run: |
+          api=$(aws cloudformation describe-stacks --stack-name brief \
+                --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          python scripts/demo.py "$api" --timeout 600

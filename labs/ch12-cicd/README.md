@@ -1,0 +1,70 @@
+# Lesson 12.3: push → test → build → deploy → smoke test → roll back
+
+GitHub Actions deploys Brief on every push that touches the app, **without any AWS key stored in GitHub**.
+The job trades a GitHub OIDC token for a role that trusts only your repository and your branch (lesson 12.2).
+
+You need: your own copy of this repository on GitHub (fork it, or push it to a new repository),
+the AWS CLI signed in with `aws login` (lesson 3.4), and the GitHub CLI `gh` signed in (`gh auth login`).
+
+## One-time setup (about 5 minutes)
+
+**1. Create the OIDC provider and two roles** (`infra/github-oidc.yaml`):
+
+```powershell
+aws cloudformation deploy --stack-name brief-github --template-file infra/github-oidc.yaml `
+  --capabilities CAPABILITY_NAMED_IAM --tags project=brief `
+  --parameter-overrides GitHubRepo=<your-name>/<your-repo> Branch=master
+```
+
+- `GitHubProvider`: registers `token.actions.githubusercontent.com` with IAM, once per account.
+  Already have one? Add `CreateProvider=false`.
+- `brief-github-deploy`: the role the workflow wears. Its trust policy checks two claims:
+  `aud = sts.amazonaws.com` and `sub = repo:<your-name>/<your-repo>:ref:refs/heads/master`.
+  A fork, another branch or another repository is refused.
+  It may push the worker image, run change sets on stack `brief`, and pass one role to CloudFormation. That is all.
+- `brief-cloudformation`: CloudFormation builds Brief's resources with this role, so the workflow never touches IAM itself.
+
+`Branch` must be the branch you push to: this course's repository uses `master`; new GitHub repositories use `main`
+(then also change `branches: [master]` in `.github/workflows/deploy.yml`).
+
+**2. Give the role ARNs to the workflow** as repository *variables* (not secrets: an ARN is not a password):
+
+```powershell
+$o = aws cloudformation describe-stacks --stack-name brief-github --query "Stacks[0].Outputs" --output json | ConvertFrom-Json
+gh variable set AWS_DEPLOY_ROLE_ARN --body ($o | ? OutputKey -eq DeployRoleArn).OutputValue
+gh variable set AWS_CFN_ROLE_ARN    --body ($o | ? OutputKey -eq StackRoleArn).OutputValue
+gh variable list
+```
+
+In the browser instead: repository → Settings → Secrets and variables → Actions → **Variables** tab → New repository variable.
+
+Without `AWS_DEPLOY_ROLE_ARN` the workflow only runs the tests, so forks stay safe and free.
+
+## Run it
+
+The first run creates the whole stack (about 4 minutes) and waits for one document to come back (about 6 minutes,
+the worker starts from zero tasks). Smoke test: `scripts/demo.py <ApiUrl> --timeout 600`.
+
+```powershell
+git apply labs/ch12-cicd/1-good-version-log.patch     # a real change: the worker logs its image version
+git commit -am "worker: log the image version"; git push
+Start-Sleep 10; gh run watch (gh run list -w deploy -L 1 --json databaseId -q ".[0].databaseId") --exit-status   # green
+git apply labs/ch12-cicd/2-bad-dockerfile.patch        # a bad change the unit tests cannot see
+git commit -am "worker: slimmer image"; git push
+Start-Sleep 10; gh run watch (gh run list -w deploy -L 1 --json databaseId -q ".[0].databaseId") --exit-status   # red, rolled back
+```
+
+Why the bad version passes the tests: they import `summarize.py` from the source folder,
+but the image no longer contains it, so the container stops at its first line.
+The worker scales from zero, so ECS's own circuit breaker never sees a deployment to stop;
+the smoke test, one real document, is what catches it.
+
+## Clean up (in this order)
+
+```powershell
+git revert --no-edit HEAD; gh variable delete AWS_DEPLOY_ROLE_ARN; gh variable delete AWS_CFN_ROLE_ARN; git push
+./scripts/teardown.ps1                                  # stack brief first: it still uses brief-cloudformation
+aws cloudformation delete-stack --stack-name brief-github
+aws cloudformation wait stack-delete-complete --stack-name brief-github
+./labs/ch15-capstone/leftovers.ps1
+```

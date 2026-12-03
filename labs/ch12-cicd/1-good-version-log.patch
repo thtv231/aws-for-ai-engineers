@@ -1,0 +1,25 @@
+diff --git a/worker/Dockerfile b/worker/Dockerfile
+index 85e0e0d..effb273 100644
+--- a/worker/Dockerfile
++++ b/worker/Dockerfile
+@@ -2,5 +2,7 @@ FROM public.ecr.aws/docker/library/python:3.12-slim
+ WORKDIR /app
+ RUN pip install --no-cache-dir boto3==1.44.17
+ COPY summarize.py worker.py ./
++ARG VERSION=dev
++ENV WORKER_VERSION=$VERSION
+ USER 1000
+ CMD ["python", "-u", "worker.py"]
+diff --git a/worker/worker.py b/worker/worker.py
+index b3ef5f8..a6b31e4 100644
+--- a/worker/worker.py
++++ b/worker/worker.py
+@@ -116,7 +116,7 @@ def main():
+     sqs = boto3.client("sqs")
+     s3 = boto3.client("s3")
+     table = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+-    log.info("worker %s polling %s", WORKER_ID, queue_url)
++    log.info("worker %s version %s polling %s", WORKER_ID, os.environ.get("WORKER_VERSION", "dev"), queue_url)
+     while True:
+         messages = sqs.receive_message(QueueUrl=queue_url, MaxNumberOfMessages=1, WaitTimeSeconds=20,
+                                        MessageSystemAttributeNames=["AWSTraceHeader", "SentTimestamp"]).get("Messages", [])
