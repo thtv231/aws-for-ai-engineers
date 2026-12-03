@@ -28,19 +28,22 @@ job_id = submit(out["ApiUrl"], "Traces follow one request across services. Logs 
 print(f"job {job_id} uploaded; waiting for DONE...")
 while table.get_item(Key={"job_id": job_id}, ConsistentRead=True).get("Item", {}).get("status") != "DONE":
     time.sleep(3)
-print("DONE. X-Ray needs a few seconds to index the trace.")
-time.sleep(20)
+print("DONE. Logs and traces arrive a little later; waiting for them...")
 
 # 1. The worker's log lines for this job; the 'received' line carries the trace ID that SQS handed over.
 worker_group = cfn.describe_stack_resource(StackName=a.stack, LogicalResourceId="WorkerLogGroup")["StackResourceDetail"]["PhysicalResourceId"]
-ev = logs.filter_log_events(logGroupName=worker_group, filterPattern=f'"{job_id}"', startTime=int(start.timestamp() * 1000))["events"]
+root, ev = None, []
+for _ in range(24):  # CloudWatch Logs can take a minute or two to show new lines
+    ev = logs.filter_log_events(logGroupName=worker_group, filterPattern=f'"{job_id}"', startTime=int(start.timestamp() * 1000))["events"]
+    for e in ev:
+        m = re.search(r"Root=(1-[0-9a-f]{8}-[0-9a-f]{24})", e["message"])
+        root = root or (m and m.group(1))
+    if root:
+        break
+    time.sleep(5)
 print("\nworker log lines for this job:")
-root = None
 for e in ev:
-    msg = e["message"].split(" INFO ", 1)[-1].strip()
-    print("  " + msg[:150])
-    m = re.search(r"Root=(1-[0-9a-f]{8}-[0-9a-f]{24})", msg)
-    root = root or (m and m.group(1))
+    print("  " + e["message"].split(" INFO ", 1)[-1].strip()[:150])
 if not root:
     sys.exit("\nno trace ID in the worker log (the request was not sampled, or the log has not arrived yet): run again")
 
@@ -48,8 +51,13 @@ if not root:
 fns = {cfn.describe_stack_resource(StackName=a.stack, LogicalResourceId=x)["StackResourceDetail"]["PhysicalResourceId"]: x
        for x in ("ApiFunction", "IngestFunction")}
 print(f"\nX-Ray trace {root}:")
-traces = xray.batch_get_traces(TraceIds=[root])["Traces"]
-segs = [json.loads(s["Document"]) for t in traces for s in t["Segments"]]
+segs = []
+for _ in range(12):  # X-Ray indexes a trace some seconds after it ends
+    traces = xray.batch_get_traces(TraceIds=[root])["Traces"]
+    segs = [json.loads(s["Document"]) for t in traces for s in t["Segments"]]
+    if segs:
+        break
+    time.sleep(5)
 for seg in sorted(segs, key=lambda d: d["start_time"]):
     name = fns.get(seg["name"], seg["name"])
     ms = f"{1000 * (seg['end_time'] - seg['start_time']):7.0f} ms" if "end_time" in seg else "  (still open)"
